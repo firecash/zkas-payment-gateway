@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse},
     routing::{get, post},
@@ -39,6 +39,40 @@ struct AppState {
     config: Config,
     gateway: Arc<Mutex<Gateway>>,
     http: reqwest::Client,
+    chain: Arc<Mutex<ChainView>>,
+}
+
+/// What the last wallet poll saw. A client that settles payments by depth (the BTCPay plugin)
+/// needs the tip the depths are measured against, and how old that reading is: a tip from a poll
+/// that has been failing for minutes must not move anything to settled.
+#[derive(Clone, Default)]
+struct ChainView {
+    tip_daa: u64,
+    synced: bool,
+    /// Unix seconds of the last poll that completed; 0 before the first.
+    observed_at: u64,
+    last_error: Option<String>,
+}
+
+/// `serverTime` is the gateway's clock at the moment of the answer, so a client measures the age
+/// of `observedAt` without trusting its own clock to agree with the gateway's.
+fn chain_json(chain: &ChainView) -> Value {
+    json!({
+        "tipDaaScore": chain.tip_daa,
+        "walletSynced": chain.synced,
+        "observedAt": chain.observed_at,
+        "serverTime": now(),
+        "lastError": chain.last_error,
+    })
+}
+
+/// Most orders one query may name. Bounds the work one request can ask of the state lock.
+const MAX_QUERY_ORDERS: usize = 500;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryBody {
+    order_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,13 +151,93 @@ async fn create_invoice(
         persist(&state.config.state_file, &gateway.snapshot()).map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
         invoice
     };
-    Ok(Json(invoice_json(&invoice)))
+    // The caller holds the API key, so it gets the merchant view: a client can then check the
+    // depth the invoice was created with before showing its address.
+    Ok(Json(invoice_full_json(&invoice)))
 }
 
-async fn get_invoice(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+/// Public for the checkout page, which polls it by the invoice's unguessable id. With the API key
+/// it also carries the payments and the chain tip, which the public view leaves out.
+async fn get_invoice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let full = authorized(&headers, &state);
+    let chain = state.chain.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?.clone();
     let gateway = state.gateway.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?;
     let invoice = gateway.invoice(&id).ok_or_else(|| api_error(StatusCode::NOT_FOUND, "invoice not found"))?;
-    Ok(Json(invoice_json(invoice)))
+    if !full {
+        return Ok(Json(invoice_json(invoice)));
+    }
+    let mut body = invoice_full_json(invoice);
+    body["chain"] = chain_json(&chain);
+    Ok(Json(body))
+}
+
+/// `GET /api/v1/invoices?orderId=…` — every invoice created for one order, with payments, and the
+/// chain tip they are measured against, read under one lock so the two agree.
+async fn list_invoices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !authorized(&headers, &state) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key"));
+    }
+    let order_id = query
+        .get("orderId")
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "orderId is required"))?;
+    let chain = state.chain.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?.clone();
+    let gateway = state.gateway.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?;
+    let invoices: Vec<Value> = gateway.invoices_for_order(order_id).into_iter().map(invoice_full_json).collect();
+    Ok(Json(json!({ "chain": chain_json(&chain), "invoices": invoices })))
+}
+
+/// `POST /api/v1/invoices/query` with `{"orderIds": [...]}` — the batch form of `list_invoices`,
+/// for a client that watches many open orders at once. One chain reading for all of them.
+async fn query_invoices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<QueryBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !authorized(&headers, &state) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key"));
+    }
+    if body.order_ids.len() > MAX_QUERY_ORDERS {
+        return Err(api_error(StatusCode::BAD_REQUEST, format!("at most {MAX_QUERY_ORDERS} orderIds per query")));
+    }
+    let wanted: HashSet<&str> = body.order_ids.iter().map(String::as_str).filter(|id| !id.is_empty()).collect();
+    let chain = state.chain.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?.clone();
+    let gateway = state.gateway.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?;
+    let invoices: Vec<Value> =
+        wanted.into_iter().flat_map(|order_id| gateway.invoices_for_order(order_id)).map(invoice_full_json).collect();
+    Ok(Json(json!({ "chain": chain_json(&chain), "invoices": invoices })))
+}
+
+/// `GET /api/v1/status` — whether the gateway can currently see the chain.
+async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !authorized(&headers, &state) {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key"));
+    }
+    let chain = state.chain.lock().map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "state lock poisoned"))?.clone();
+    Ok(Json(json!({
+        "network": network_name(state.config.prefix),
+        "now": now(),
+        "chain": chain_json(&chain),
+    })))
+}
+
+fn network_name(prefix: Prefix) -> &'static str {
+    match prefix {
+        Prefix::Mainnet => "mainnet",
+        Prefix::Testnet => "testnet",
+        Prefix::Simnet => "simnet",
+        Prefix::Devnet => "devnet",
+        #[allow(unreachable_patterns)]
+        _ => "other",
+    }
 }
 
 async fn checkout(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> impl IntoResponse {
@@ -160,6 +274,28 @@ fn invoice_json(invoice: &Invoice) -> Value {
     })
 }
 
+/// The merchant's view: the public fields plus each payment, the depth this invoice requires, and
+/// the address index (so a merchant can check the address against their own wallet).
+fn invoice_full_json(invoice: &Invoice) -> Value {
+    let mut body = invoice_json(invoice);
+    body["requiredBlueScore"] = json!(invoice.required_blue_score);
+    body["diversifierIndex"] = json!(invoice.diversifier_index);
+    body["payments"] = Value::Array(
+        invoice
+            .payments
+            .iter()
+            .map(|payment| {
+                json!({
+                    "transactionId": hex::encode(payment.transaction_id),
+                    "amountSompi": payment.amount_sompi.to_string(),
+                    "daaScore": payment.daa_score,
+                })
+            })
+            .collect(),
+    );
+    body
+}
+
 fn format_units(value: u64) -> String {
     let whole = value / 100_000_000;
     let fractional = format!("{:08}", value % 100_000_000).trim_end_matches('0').to_owned();
@@ -187,7 +323,19 @@ fn persist(path: &Path, snapshot: &GatewaySnapshot) -> Result<(), String> {
 
 async fn observer(state: AppState) {
     loop {
-        if let Err(error) = poll_wallet(&state).await {
+        let result = poll_wallet(&state).await;
+        if let Ok(mut chain) = state.chain.lock() {
+            match &result {
+                // The tip is published only with the payments read in the same poll, so a client
+                // never measures a payment against a tip that poll did not see.
+                Ok((tip, synced)) => {
+                    *chain = ChainView { tip_daa: *tip, synced: *synced, observed_at: now(), last_error: None };
+                }
+                // A failed poll keeps the last good tip and its age: clients judge staleness.
+                Err(error) => chain.last_error = Some(error.clone()),
+            }
+        }
+        if let Err(error) = result {
             eprintln!("gateway wallet observer: {error}");
         }
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -261,7 +409,7 @@ fn paid_at(row: &Value) -> u64 {
     row.get("timestamp").and_then(Value::as_u64).map(|ms| ms / 1000).filter(|t| *t > 0).unwrap_or_else(now).min(now())
 }
 
-async fn poll_wallet(state: &AppState) -> Result<(), String> {
+async fn poll_wallet(state: &AppState) -> Result<(u64, bool), String> {
     // Fetch the tip first: without a real reference every payment would confirm
     // instantly (the old code fabricated `daa + 10_000` / `u64::MAX` as the
     // sink), so a merchant would treat a 0-conf payment as final. On a failed
@@ -406,7 +554,7 @@ async fn poll_wallet(state: &AppState) -> Result<(), String> {
             }
         });
     }
-    Ok(())
+    Ok((tip_daa, wallet_synced))
 }
 
 /// Delivered until the endpoint answers 2xx, a few times over about 20 minutes. Sent once and
@@ -438,7 +586,15 @@ fn config() -> Result<Config, String> {
         public_url: required("ZKAS_GATEWAY_PUBLIC_URL")?,
         api_key: required("ZKAS_GATEWAY_API_KEY")?,
         fvk,
-        prefix: Prefix::Mainnet,
+        // Addresses carry the network; a devnet gateway handing out `zkas:` addresses would
+        // describe payments no devnet wallet can make.
+        prefix: match env::var("ZKAS_GATEWAY_NETWORK").as_deref().unwrap_or("mainnet") {
+            "mainnet" => Prefix::Mainnet,
+            "testnet" => Prefix::Testnet,
+            "simnet" => Prefix::Simnet,
+            "devnet" => Prefix::Devnet,
+            other => return Err(format!("ZKAS_GATEWAY_NETWORK must be mainnet, testnet, simnet or devnet, not {other}")),
+        },
         state_file: env::var("ZKAS_GATEWAY_STATE").unwrap_or_else(|_| "zkas-gateway.json".into()).into(),
         walletd_url: env::var("ZKAS_WALLETD_URL").unwrap_or_else(|_| "http://127.0.0.1:8501".into()),
         wallet_token: required("ZKAS_WALLET_TOKEN")?,
@@ -467,11 +623,18 @@ async fn main() -> Result<(), String> {
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|error| error.to_string())?;
-    let state = AppState { config: config.clone(), gateway: Arc::new(Mutex::new(gateway)), http };
+    let state = AppState {
+        config: config.clone(),
+        gateway: Arc::new(Mutex::new(gateway)),
+        http,
+        chain: Arc::new(Mutex::new(ChainView::default())),
+    };
     tokio::spawn(observer(state.clone()));
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"ok": true})) }))
-        .route("/api/v1/invoices", post(create_invoice))
+        .route("/api/v1/status", get(status))
+        .route("/api/v1/invoices", post(create_invoice).get(list_invoices))
+        .route("/api/v1/invoices/query", post(query_invoices))
         .route("/api/v1/invoices/:id", get(get_invoice))
         .route("/checkout/:id", get(checkout))
         .with_state(state);
@@ -486,6 +649,39 @@ mod tests {
 
     fn addr(b: u8) -> String {
         String::from(&Address::new(Prefix::Mainnet, Version::ShieldedOrchard, &[b; 43]))
+    }
+
+    /// The merchant view is what the BTCPay plugin settles from: amounts as strings (they exceed
+    /// 2^53), txids as hex, depth inputs as numbers. The public view must not carry payments.
+    #[test]
+    fn the_merchant_view_carries_payments_and_the_public_view_does_not() {
+        let fvk = {
+            let sk = Option::<orchard::keys::SpendingKey>::from(orchard::keys::SpendingKey::from_bytes([7; 32])).unwrap();
+            orchard::keys::FullViewingKey::from(&sk).to_bytes()
+        };
+        let mut gateway = Gateway::new(&fvk, Prefix::Devnet, "http://127.0.0.1:1").unwrap();
+        let invoice = gateway
+            .create_invoice(CreateInvoice {
+                order_id: "o".into(),
+                amount_sompi: 9_007_199_254_740_993,
+                now: 1_000,
+                expires_in: 900,
+                required_blue_score: 60,
+                redirect_url: None,
+                metadata: HashMap::new(),
+                idempotency_key: None,
+            })
+            .unwrap();
+        assert!(invoice.address.starts_with("zkasdev:"));
+        let raw = <[u8; 43]>::try_from(Address::try_from(invoice.address.as_str()).unwrap().payload.as_slice()).unwrap();
+        gateway.observe_payment(raw, [0xab; 32], 9_007_199_254_740_993, 500, 500, 500, 1_100).unwrap();
+        let invoice = gateway.invoice(&invoice.id).unwrap();
+        let full = invoice_full_json(invoice);
+        assert_eq!(full["requiredBlueScore"], 60);
+        assert_eq!(full["payments"][0]["transactionId"], hex::encode([0xab; 32]));
+        assert_eq!(full["payments"][0]["amountSompi"], "9007199254740993");
+        assert_eq!(full["payments"][0]["daaScore"], 500);
+        assert!(invoice_json(invoice).get("payments").is_none());
     }
 
     #[test]

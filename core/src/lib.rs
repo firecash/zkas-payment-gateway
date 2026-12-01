@@ -118,6 +118,9 @@ pub struct Gateway {
     next_diversifier: u32,
     invoices: HashMap<String, Invoice>,
     by_address: HashMap<[u8; 43], String>,
+    /// Invoice ids per order, in creation order: a merchant polling its open orders must not
+    /// cost a scan of every invoice the gateway ever issued.
+    by_order: HashMap<String, Vec<String>>,
     idempotency: HashMap<String, String>,
     seen_transactions: HashSet<([u8; 32], String)>,
 }
@@ -132,6 +135,7 @@ impl Gateway {
             next_diversifier: 1,
             invoices: HashMap::new(),
             by_address: HashMap::new(),
+            by_order: HashMap::new(),
             idempotency: HashMap::new(),
             seen_transactions: HashSet::new(),
         })
@@ -180,6 +184,7 @@ impl Gateway {
             payments: vec![],
         };
         self.by_address.insert(raw, id.clone());
+        self.by_order.entry(invoice.order_id.clone()).or_default().push(id.clone());
         if let Some(key) = request.idempotency_key {
             self.idempotency.insert(key, id.clone());
         }
@@ -189,6 +194,16 @@ impl Gateway {
 
     pub fn invoice(&self, id: &str) -> Option<&Invoice> {
         self.invoices.get(id)
+    }
+
+    /// Every invoice created for `order_id`, oldest first. A shop may hand out more than one
+    /// address for one order (BTCPay asks for a fresh one after a partial payment), and a payment
+    /// to any of them belongs to the order.
+    pub fn invoices_for_order(&self, order_id: &str) -> Vec<&Invoice> {
+        let mut invoices: Vec<&Invoice> =
+            self.by_order.get(order_id).into_iter().flatten().filter_map(|id| self.invoices.get(id)).collect();
+        invoices.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.diversifier_index.cmp(&b.diversifier_index)));
+        invoices
     }
 
     pub fn snapshot(&self) -> GatewaySnapshot {
@@ -220,6 +235,7 @@ impl Gateway {
                 gateway.seen_transactions.insert((payment.transaction_id, invoice.id.clone()));
             }
             gateway.by_address.insert(raw, invoice.id.clone());
+            gateway.by_order.entry(invoice.order_id.clone()).or_default().push(invoice.id.clone());
             gateway.invoices.insert(invoice.id.clone(), invoice);
         }
         Ok(gateway)
@@ -549,6 +565,22 @@ mod tests {
         snap.next_diversifier = 1;
         let mut restored = Gateway::restore(&fvk, Prefix::Mainnet, "https://pay.zkas.info", snap).unwrap();
         assert_ne!(restored.create_invoice(request(None)).unwrap().address, a.address);
+    }
+
+    #[test]
+    fn invoices_for_an_order_are_all_listed_in_creation_order_and_no_others() {
+        let mut gateway = gateway();
+        let first = gateway.create_invoice(CreateInvoice { order_id: "btcpay-A".into(), ..request(None) }).unwrap();
+        gateway.create_invoice(CreateInvoice { order_id: "btcpay-B".into(), ..request(None) }).unwrap();
+        let second = gateway.create_invoice(CreateInvoice { order_id: "btcpay-A".into(), now: 1_001, ..request(None) }).unwrap();
+        let listed: Vec<&str> = gateway.invoices_for_order("btcpay-A").iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(listed, vec![first.id.as_str(), second.id.as_str()]);
+        assert_ne!(first.address, second.address);
+        assert!(gateway.invoices_for_order("btcpay-C").is_empty());
+        let fvk = fvk_bytes_from_seed([7; 32]).unwrap();
+        let restored = Gateway::restore(&fvk, Prefix::Mainnet, "https://pay.zkas.info", gateway.snapshot()).unwrap();
+        let listed: Vec<&str> = restored.invoices_for_order("btcpay-A").iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(listed, vec![first.id.as_str(), second.id.as_str()], "the order index is rebuilt on restore");
     }
 
     #[test]

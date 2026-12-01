@@ -60,6 +60,31 @@ Possible statuses are:
 
 Fulfil an order only for `confirmed` or `overpaid`.
 
+With the API key (`Authorization: Bearer …`) the same request returns the merchant view: also
+`requiredBlueScore`, `diversifierIndex`, `payments` (`transactionId`, `amountSompi` as a string,
+`daaScore`) and `chain`.
+
+### Merchant reads for integrations that keep their own books
+
+These need the API key. Each answer carries `chain`:
+
+```json
+{ "tipDaaScore": 11063366, "walletSynced": true, "observedAt": 1796115000, "serverTime": 1796115002, "lastError": null }
+```
+
+A payment's depth is `tipDaaScore - daaScore`. Settle nothing from an answer whose
+`walletSynced` is false or whose `serverTime - observedAt` is large (the gateway has not read
+the chain recently). The gateway withdraws a payment the chain no longer shows only while it is
+shallower than the invoice's `requiredBlueScore`, so settle at that depth or deeper.
+
+| Request | Answer |
+|---|---|
+| `GET /api/v1/status` | `network`, `now`, `chain` |
+| `GET /api/v1/invoices?orderId=…` | every invoice created for that order (an order may be given several addresses), with `chain` |
+| `POST /api/v1/invoices/query` `{"orderIds": [...]}` | the same for up to 500 orders at once |
+
+`POST /api/v1/invoices` answers with the merchant view too.
+
 ## 3. Receive webhooks
 
 Set `ZKAS_GATEWAY_WEBHOOK_URL` and `ZKAS_GATEWAY_WEBHOOK_SECRET` on the gateway.
