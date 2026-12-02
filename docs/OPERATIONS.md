@@ -17,6 +17,12 @@ ZKAS_GATEWAY_STATE=/var/lib/zkas-gateway/state.json
 ```
 
 Put TLS and request limits in a reverse proxy. Back up the state file and FVK.
+
+The state file maps every issued address to its invoice. If it is missing and the watched wallet
+has already received payments, the gateway refuses to start: starting empty would hand out old
+invoice addresses again, and a late payment to one would be credited to a new order. Restore the
+file from backup. `ZKAS_GATEWAY_ALLOW_EMPTY_STATE=1` overrides this only for a wallet that never
+had an invoice issued for it.
 The FVK cannot spend funds, but disclosure reveals merchant transaction activity.
 
 ```bash

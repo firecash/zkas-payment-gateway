@@ -603,9 +603,52 @@ fn config() -> Result<Config, String> {
     })
 }
 
+/// Whether the watched wallet has ever received a payment. Retries while walletd starts, so a
+/// gateway started beside it does not decide on an empty answer.
+async fn wallet_has_receipts(http: &reqwest::Client, config: &Config) -> Result<bool, String> {
+    let mut last = String::new();
+    for _ in 0..40 {
+        let response = http
+            .get(format!("{}/api/wallet/history?limit=5000", config.walletd_url.trim_end_matches('/')))
+            .header("x-wallet-token", &config.wallet_token)
+            .send()
+            .await;
+        match response {
+            Ok(r) if r.status().is_success() => {
+                let body: Value = r.json().await.map_err(|e| e.to_string())?;
+                let rows = body.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
+                let total = body.get("total").and_then(Value::as_u64).unwrap_or(rows.len() as u64);
+                return Ok(total > 0 && (rows.is_empty() || rows.iter().any(|r| r.get("kind").and_then(Value::as_str) == Some("received"))));
+            }
+            Ok(r) => last = format!("walletd history returned {}", r.status()),
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    Err(format!("walletd did not answer: {last}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let config = config()?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|error| error.to_string())?;
+    // Without its state the gateway starts handing out addresses from index 1 again, and a
+    // payment to an address an earlier invoice was given (a late payer, a saved QR code) would be
+    // credited to whichever new invoice now holds it. A wallet that has already been paid means
+    // the state existed: restore it from backup instead of starting empty.
+    if !Path::new(&config.state_file).exists() && env::var("ZKAS_GATEWAY_ALLOW_EMPTY_STATE").as_deref() != Ok("1") {
+        if wallet_has_receipts(&http, &config).await? {
+            return Err(format!(
+                "no gateway state at {} but the watched wallet has already received payments: restore the \
+                 state file from backup (starting empty would re-issue old invoice addresses). Set \
+                 ZKAS_GATEWAY_ALLOW_EMPTY_STATE=1 only if no invoice was ever issued for this wallet.",
+                config.state_file.display()
+            ));
+        }
+    }
     let gateway = match fs::read(&config.state_file) {
         Ok(bytes) => Gateway::restore(
             &config.fvk,
@@ -619,10 +662,6 @@ async fn main() -> Result<(), String> {
         }
         Err(error) => return Err(error.to_string()),
     };
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|error| error.to_string())?;
     let state = AppState {
         config: config.clone(),
         gateway: Arc::new(Mutex::new(gateway)),
